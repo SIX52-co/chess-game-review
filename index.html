@@ -402,7 +402,7 @@ input[type="text"], select { background: var(--panel-2); border: 1px solid var(-
             <option value="16" selected>Standard: depth 16</option>
             <option value="20">Deep: depth 20 (slower)</option>
           </select>
-          <span class="help">Stockfish runs in your browser. Moves flagged as mistakes get a second, deeper look.</span>
+          <span class="help">Stockfish runs in your browser. Errors, highlights and close calls get a second, deeper look.</span>
         </div>
       </div>
       <footer class="side-f" id="sideFoot"></footer>
@@ -435,7 +435,10 @@ const SAMPLE = `[Event "Paris Opera"]
 
 const VAL = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 const SEEVAL = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
-const DEFAULT_USER = 'kingwill15';
+const DEFAULT_USER = '';
+// How hard to look, by the depth setting: positions searched per move (moves that get a second look get four times as many).
+// A fixed amount of work, not time, so the same game always gets the same review.
+const NODES = { 12: 100000, 16: 250000, 20: 600000 };
 const MOVETIME = { 12: 600, 16: 1500, 20: 4000 };
 const NAMES = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
 
@@ -519,6 +522,8 @@ const BOOK_LINES = [
   ['Four Knights Game', 'e4 e5 Nf3 Nc6 Nc3 Nf6'], ['Four Knights Game: Spanish Variation', 'e4 e5 Nf3 Nc6 Nc3 Nf6 Bb5'],
   ['Four Knights Game: Scotch Variation', 'e4 e5 Nf3 Nc6 Nc3 Nf6 d4 exd4 Nxd4'], ['Three Knights Opening', 'e4 e5 Nf3 Nc6 Nc3'],
   ['Ponziani Opening', 'e4 e5 Nf3 Nc6 c3'],
+  ['Ponziani Opening: Jaenisch Counterattack', 'e4 e5 Nf3 Nc6 c3 Nf6'], ['Ponziani Opening: Jaenisch Counterattack', 'e4 e5 Nf3 Nc6 c3 Nf6 d4 Nxe4 d5'],
+  ['Ponziani Opening: Steinitz Variation', 'e4 e5 Nf3 Nc6 c3 d5 Qa4 f6'],
   ['Petrov\u2019s Defense', 'e4 e5 Nf3 Nf6'], ['Petrov\u2019s Defense: Classical Attack', 'e4 e5 Nf3 Nf6 Nxe5 d6 Nf3 Nxe4 d4 d5 Bd3'],
   ['Philidor Defense', 'e4 e5 Nf3 d6'], ['Philidor Defense', 'e4 e5 Nf3 d6 d4 exd4 Nxd4 Nf6 Nc3'], ['Philidor Defense: Lion Variation', 'e4 e5 Nf3 d6 d4 Nf6 Nc3 Nbd7'],
   ['Bishop\u2019s Opening', 'e4 e5 Bc4'], ['Bishop\u2019s Opening: Berlin Defense', 'e4 e5 Bc4 Nf6'], ['Bishop\u2019s Opening: Berlin Defense', 'e4 e5 Bc4 Nf6 d3 c6'],
@@ -609,7 +614,7 @@ class Engine {
   send(cmd) { this.w.postMessage(cmd); }
   analyze(fen, depth, opts = {}) {
     return new Promise((resolve, reject) => {
-      const job = { fen, depth, movetime: opts.movetime || MOVETIME[depth] || 0, resolve, reject, tag: opts.tag || null };
+      const job = { fen, depth, nodes: opts.nodes || 0, movetime: opts.nodes ? opts.nodes / 50 : opts.movetime || MOVETIME[depth] || 0, resolve, reject, tag: opts.tag || null };
       if (opts.priority) {
         this.queue = this.queue.filter(j => { if (j.tag === job.tag) { j.resolve(null); return false; } return true; });
         this.queue.unshift(job);
@@ -639,8 +644,10 @@ class Engine {
           done({ lines: lines.filter(Boolean), bestmove: line.split(' ')[1] });
         }
       };
+      // With a node count, also forget earlier searches, so the answer never depends on what was asked before.
+      if (job.nodes) this.send('ucinewgame');
       this.send('position fen ' + job.fen);
-      this.send('go depth ' + job.depth + (job.movetime ? ' movetime ' + job.movetime : ''));
+      this.send('go ' + (job.nodes ? 'nodes ' + job.nodes : 'depth ' + job.depth) + (job.movetime ? ' movetime ' + job.movetime : ''));
     });
     job.resolve(res);
     this.busy = false;
@@ -764,13 +771,39 @@ function worstHanging(fenAfter) {
   for (const sq of sqs) { const g = see(c, sq); if (g > 0 && (!worst || g > worst.gain)) worst = { sq, type: c.get(sq).type, gain: g }; }
   return worst;
 }
-function isSacrifice(m, _ea) {
+/* Material `col` gains (or loses, if negative) along an engine line, at each point where no capture is pending. */
+function lineSwings(fen, pv, col, plies) {
+  const c = new Chess(fen), start = material(fen, col), out = [];
+  for (let k = 0; k < Math.min(pv.length, plies); k++) {
+    if (!uciMove(c, pv[k])) break;
+    const next = pv[k + 1];
+    if (next ? !c.get(next.slice(2, 4)) : !c.in_check()) out.push(material(c.fen(), col) - start);
+  }
+  return out;
+}
+/* Material a line really wins: still there at each of its last three quiet points, so a passing trade doesn't count. */
+function lineWins(fen, pv, col) { const xs = lineSwings(fen, pv, col, 10).slice(-3); return xs.length ? Math.max(0, Math.min(...xs)) : 0; }
+/* What the played move lost and what the best move would have won beyond it, both counted from before the move. */
+function lineFacts(m, a, ea) {
+  const opp = m.color === 'w' ? 'b' : 'w', reply = (ea.lines && ea.lines[0] && ea.lines[0].pv) || [], best = (a.bestEval && a.bestEval.pv) || [];
+  const played = [m.uci, ...reply], end = pv => lineSwings(m.fenBefore, pv, m.color, 10).pop() || 0;
+  return { lost: lineWins(m.fenBefore, played, opp), won: Math.min(lineWins(m.fenBefore, best, m.color), end(best) - end(played)), reply: reply[0] ? uciToSan(m.fenAfter, reply[0]) : '', best };
+}
+const worth = v => v >= 9 ? 'a queen\u2019s worth of material' : v >= 5 ? 'a rook\u2019s worth of material' : v >= 3 ? 'a piece' : v === 2 ? 'two pawns\u2019 worth of material' : 'a pawn';
+function isSacrifice(m, ea) {
   if (VAL[m.piece] < 3) return false;
   const capV = m.captured ? VAL[m.captured] : 0;
   const g = see(new Chess(m.fenAfter), m.to);
   // Only a piece that moves to a square where it can be won counts; allowing material to be won elsewhere does not.
-  return g >= 2 && g - capV >= 1;
+  if (!(g >= 2 && g - capV >= 1)) return false;
+  // If the engine's reply takes it, you must still be down material once the captures stop: winning it straight back is a trade.
+  const pv = (ea.lines && ea.lines[0] && ea.lines[0].pv) || [];
+  if (mateFor(ea, m.color) || !pv[0] || pv[0].slice(2, 4) !== m.to) return true;
+  const xs = lineSwings(m.fenBefore, [m.uci, ...pv], m.color, 10);
+  return !xs.length || xs[0] <= -1;
 }
+/* Taking something that was simply left hanging: a good move, but not a hard one to find. */
+function freeCapture(m) { return !!m.captured && VAL[m.captured] - see(new Chess(m.fenAfter), m.to) >= 2; }
 
 /* ---------- PGN ---------- */
 function parsePGN(text) {
@@ -829,8 +862,9 @@ function buildGame(text) {
     const prev = i >= 2 ? moves[i - 2].clock : base;
     if (prev != null) m.spent = Math.max(0, prev - m.clock + inc);
   });
+  // Look at every early position, not just an unbroken run: openings are often reached by another move order.
   let bookPly = 0;
-  if (!headers.FEN) while (bookPly < moves.length && BOOK.has(posKey(moves[bookPly].fenAfter))) bookPly++;
+  if (!headers.FEN) for (let i = 0; i < Math.min(moves.length, 20); i++) if (BOOK.has(posKey(moves[i].fenAfter))) bookPly = i + 1;
   let opening = '';
   for (let i = 0; i < bookPly; i++) { const n = BOOK.get(posKey(moves[i].fenAfter)); if (n) opening = n; }
   return { headers, moves, fens, bookPly, opening: opening || headers.Opening || '', base };
@@ -869,8 +903,41 @@ function loadGame(text) {
   return true;
 }
 
+/* A forced mate the engine has found stays found. Searches of neighbouring positions can disagree (mate in 5, then just
+   "winning", then mate in 4), so carry each mate along the moves that were actually played. */
+function settleMates() {
+  const E = S.evals;
+  for (let i = 0; i < S.moves.length; i++) {
+    const eb = E[i], ea = E[i + 1], m = S.moves[i], opp = m.color === 'w' ? 'b' : 'w';
+    if (!eb || !ea || ea.terminal) continue;
+    const l = (eb.lines || []).find(x => x.pv && x.pv[0] === m.uci);
+    const mine = l ? mateFor(l, m.color) : 0, theirs = mateFor(eb, opp);
+    const n = mine > 1 && !mateFor(ea, m.color) ? mine - 1 : theirs && !mateFor(ea, opp) ? theirs : 0;
+    if (!n) continue;
+    const mate = ((mine > 1 ? m.color : opp) === 'w' ? 1 : -1) * n, old = ea.lines && ea.lines[0];
+    const pv = l && l.pv.length > 1 ? l.pv.slice(1) : (old && old.pv) || [];
+    E[i + 1] = { ...ea, cp: null, mate, lines: [{ depth: old ? old.depth : 0, cp: null, mate, pv }, ...(ea.lines || []).slice(1).filter(x => x.pv[0] !== pv[0])] };
+  }
+  for (let i = S.moves.length - 1; i >= 0; i--) {
+    const eb = E[i], ea = E[i + 1], m = S.moves[i];
+    if (!eb || !ea || eb.terminal) continue;
+    const n = ea.terminal === 'mate' ? 1 : mateFor(ea, m.color) ? mateFor(ea, m.color) + 1 : 0;
+    if (!n || (mateFor(eb, m.color) && mateFor(eb, m.color) <= n)) continue;
+    const mate = m.color === 'w' ? n : -n, next = ea.lines && ea.lines[0];
+    E[i] = { ...eb, cp: null, mate, lines: [{ depth: 0, cp: null, mate, pv: [m.uci, ...((next && next.pv) || [])] }, ...(eb.lines || []).filter(x => x.pv[0] !== m.uci)] };
+  }
+}
+function classifyAll() { settleMates(); for (let i = 0; i < S.moves.length; i++) S.an[i] = classify(i); }
+/* Close enough to a cutoff that a deeper look could change the label. */
+function borderline(a, i) {
+  if (a.cls === 'book' || a.cls === 'forced') return false;
+  if (CUTS.slice(2).some(c => Math.abs(a.loss - c) < 1)) return true;
+  const [l0, l1] = S.evals[i].lines || [], col = S.moves[i].color;
+  return a.cls === 'best' && !!l1 && Math.abs(winFor(col, l0) - winFor(col, l1) - GREAT_GAP) < 1.5;
+}
+
 async function runAnalysis() {
-  const token = ++S.run;
+  const token = ++S.run, nodes = NODES[S.depth] || NODES[16];
   S.analyzing = true; S.done = 0; S.verify = null;
   S.evals = new Array(S.fens.length).fill(null);
   S.an = new Array(S.moves.length).fill(null);
@@ -880,7 +947,7 @@ async function runAnalysis() {
     let ev = terminalEval(S.fens[i]);
     if (!ev) {
       let r;
-      try { r = await engine.analyze(S.fens[i], S.depth); } catch (e) { S.analyzing = false; render(); return; }
+      try { r = await engine.analyze(S.fens[i], S.depth, { nodes }); } catch (e) { S.analyzing = false; render(); return; }
       if (token !== S.run) return;
       if (!r) { i--; continue; }
       const l0 = r.lines[0] || { cp: 0, mate: null, pv: [r.bestmove] };
@@ -891,26 +958,30 @@ async function runAnalysis() {
     if (i > 0) S.an[i - 1] = classify(i - 1);
     render();
   }
+  classifyAll();
   const redo = new Set();
-  S.an.forEach((a, i) => { if (a && ['mistake', 'blunder', 'miss'].includes(a.cls)) { redo.add(i); redo.add(i + 1); } });
+  S.an.forEach((a, i) => { if (['mistake', 'blunder', 'miss', 'brilliant', 'great'].includes(a.cls) || borderline(a, i)) { redo.add(i); redo.add(i + 1); } });
   const list = [...redo].filter(p => !S.evals[p].terminal).sort((x, y) => x - y);
   S.verify = { done: 0, total: list.length };
   render();
   for (const p of list) {
     if (token !== S.run) return;
     let r;
-    try { r = await engine.analyze(S.fens[p], S.depth + 4, { movetime: (MOVETIME[S.depth] || 1500) * 2.5 }); } catch (e) { break; }
+    try { r = await engine.analyze(S.fens[p], S.depth + 4, { nodes: nodes * 4 }); } catch (e) { break; }
     if (token !== S.run) return;
     if (r && r.lines[0]) S.evals[p] = { cp: r.lines[0].cp, mate: r.lines[0].mate, lines: r.lines };
     S.verify.done++;
     renderProgress();
   }
-  for (let i = 0; i < S.moves.length; i++) S.an[i] = classify(i);
+  classifyAll();
   S.verify = null;
   S.analyzing = false;
   render();
 }
 
+const SLIP = new Set(['inaccuracy', 'mistake', 'miss', 'blunder']), SERIOUS = new Set(['mistake', 'miss', 'blunder']);
+const CUTS = [0.25, 3, 6, 10, 20]; // win% lost at which a move becomes Excellent, Good, Inaccuracy, Mistake, Blunder
+const GREAT_GAP = 8;               // win% the best move must be ahead of the second-best to be Great
 function classify(i) {
   const m = S.moves[i], col = m.color, eb = S.evals[i], ea = S.evals[i + 1];
   const lines = eb.lines || [];
@@ -922,23 +993,31 @@ function classify(i) {
   let cpLoss = mi === 0 ? 0 : Math.max(0, cpFor(col, l0) - cpFor(col, afterE));
   const legal = new Chess(m.fenBefore).moves().length;
   const prev = i > 0 ? S.an[i - 1] : null;
-  const isRecapture = i > 0 && S.moves[i - 1].captured && S.moves[i - 1].to === m.to;
+  // Taking the piece that just moved there (a recapture, or a check that could be taken) is no discovery.
+  const takesBack = i > 0 && m.captured && S.moves[i - 1].to === m.to;
+  // Moves to mate from here: with the best move, and with the move played.
+  const mateBest = mateFor(l0, col);
+  const matePlayed = ea.terminal === 'mate' ? 1 : mi >= 0 ? mateFor(lines[mi], col) : mateFor(ea, col) ? mateFor(ea, col) + 1 : 0;
+  const slowMate = mi !== 0 && mateBest > 0 && (!matePlayed || matePlayed > mateBest);
+  const gap = lines[1] ? winFor(col, l0) - winFor(col, lines[1]) : 100;
   let cls;
   if (i < S.bookPly) { cls = 'book'; loss = 0; cpLoss = 0; }
   else if (legal === 1) cls = 'forced';
-  // Brilliant: a sound sacrifice that is clearly the best move (second line 3+ win% worse).
-  else if (loss <= 2 && (Wb < 97 || mateFor(l0, col)) && Wa >= 45 && (!lines[1] || winFor(col, l0) - winFor(col, lines[1]) >= 3) && isSacrifice(m, ea)) cls = 'brilliant';
-  else if (mi === 0 || loss < 0.25) {
+  // Brilliant: a sound sacrifice that is clearly the best move (second line 3+ win% worse). When you were winning
+  // anyway it needs a wide gap, unless it forces mate.
+  else if (loss <= 2 && !slowMate && (Wb < 97 || mateBest || gap >= GREAT_GAP) && Wa >= 45 && gap >= 3 && isSacrifice(m, ea)) cls = 'brilliant';
+  else if (!slowMate && (mi === 0 || loss < CUTS[0])) {
     cls = 'best';
-    const l1 = lines[1];
-    if (mi === 0 && l1 && winFor(col, l0) - winFor(col, l1) >= 8 && !isRecapture && ea.terminal !== 'mate') cls = 'great';
+    // Great: the one move that punishes the opponent's slip. Taking a piece left hanging is just Best.
+    if (mi === 0 && lines[1] && gap >= GREAT_GAP && prev && SLIP.has(prev.cls) && !takesBack && !freeCapture(m) && ea.terminal !== 'mate') cls = 'great';
   }
-  else if (loss < 3) cls = 'excellent';
-  else if (loss < 6) cls = 'good';
-  else if (loss < 10) cls = 'inaccuracy';
-  else if (loss < 20) cls = 'mistake';
+  else if (loss < CUTS[1]) cls = 'excellent';
+  else if (loss < CUTS[2]) cls = 'good';
+  else if (loss < CUTS[3]) cls = 'inaccuracy';
+  else if (loss < CUTS[4]) cls = 'mistake';
   else cls = 'blunder';
-  if ((cls === 'mistake' || cls === 'blunder' || cls === 'inaccuracy') && prev && prev.loss >= 5 && Wb >= 60) cls = 'miss'; // failed to punish the opponent's error
+  // Miss: the opponent had just made a serious error and this doesn't punish it. Going from winning to losing is still a Blunder.
+  if (SLIP.has(cls) && prev && SERIOUS.has(prev.cls) && Wb >= 60 && Wa >= 30) cls = 'miss';
   const acc = clamp(103.1668 * Math.exp(-0.095 * loss) - 3.1669, 0, 100);
   const bestUci = l0.pv ? l0.pv[0] : null;
   const a = {
@@ -959,7 +1038,8 @@ function buildNote(i, a) {
       return `A sound sacrifice. ${m.san} puts your ${NAMES[m.piece]} en prise, and the engine still rates it the strongest move.`;
     case 'great': return `The only move that holds. The next best try, ${a.secondSan}, would have left the game at ${fmtEval(a.secondEval)}.`;
     case 'best': return ea.terminal === 'mate' ? 'Checkmate. Game over.' : 'This is the engine\u2019s top choice.';
-    case 'excellent': return `Nearly as strong as the engine move, ${a.bestSan}.`;
+    case 'excellent': if (mateFor(a.bestEval, col)) return `Still winning, but ${a.bestSan} was faster: mate in ${mateFor(a.bestEval, col)}.`;
+      return `Nearly as strong as the engine move, ${a.bestSan}.`;
     case 'good': return `A reasonable move. ${a.bestSan} would have kept more of your edge.`;
     case 'forced': return 'This was the only legal move.';
   }
@@ -967,14 +1047,20 @@ function buildNote(i, a) {
   if (a.cls === 'miss') out.push('Your opponent had just slipped, and this lets the chance go by.');
   const mOpp = mateFor(ea, opp);
   if (mOpp) out.push(`It allows mate in ${mOpp}.`);
-  else { const h = worstHanging(m.fenAfter); if (h && h.gain >= 2) out.push(`It leaves your ${NAMES[h.type]} on ${h.sq} vulnerable.`); }
+  else { const h = worstHanging(m.fenAfter); if (h && h.gain >= 2 && !(m.captured && h.sq === m.to && VAL[m.captured] >= h.gain)) out.push(`It leaves your ${NAMES[h.type]} on ${h.sq} vulnerable.`); }
   const mMe = mateFor(a.bestEval, col);
   if (mMe) out.push(`You had mate in ${mMe}, starting with ${a.bestSan}.`);
   else if (a.bestUci) {
     const c = new Chess(m.fenBefore); const bm = uciMove(c, a.bestUci);
-    if (bm && bm.captured && VAL[bm.captured] >= 3 && VAL[bm.captured] - see(c, bm.to) >= 2) out.push(`${a.bestSan} would have won the ${NAMES[bm.captured]} on ${bm.to}.`);
+    if (bm && bm.captured && !(m.captured && m.to === bm.to) && VAL[bm.captured] >= 3 && VAL[bm.captured] - see(c, bm.to) >= 2) out.push(`${a.bestSan} would have won the ${NAMES[bm.captured]} on ${bm.to}.`);
   }
-  if (out.length < 2) out.push(`${a.bestSan} was the better move.`);
+  if (out.length === (a.cls === 'miss' ? 1 : 0) && a.bestUci) {
+    const f = lineFacts(m, a, ea);
+    if (f.lost >= 1) out.push(`After ${f.reply}, it loses ${worth(f.lost)}.`);
+    if (f.won >= 1) out.push(`${a.bestSan} would have won ${worth(f.won)}.`);
+    else if (f.best.length >= 3) out.push(`${a.bestSan} was better: ${pvToSan(m.fenBefore, f.best, 3)}.`);
+  }
+  if (!out.some(t => t.includes(a.bestSan))) out.push(`${a.bestSan} was the better move.`);
   return out.join(' ');
 }
 
@@ -989,7 +1075,7 @@ function coachText(i) {
   let hang = null, missed = null, allowsMate = mateFor(ea, opp), hadMate = mateFor(a.bestEval, col);
   if (!NOT_ERRORS.has(a.cls)) {
     const h = worstHanging(m.fenAfter); if (h && h.gain >= 2 && !(m.captured && h.sq === m.to && VAL[m.captured] >= h.gain)) hang = h;
-    if (a.bestUci) { const c = new Chess(m.fenBefore); const bm = uciMove(c, a.bestUci); if (bm && bm.captured && VAL[bm.captured] >= 2 && VAL[bm.captured] - see(c, bm.to) >= 2) missed = { piece: PCN[bm.captured], sq: bm.to }; }
+    if (a.bestUci) { const c = new Chess(m.fenBefore); const bm = uciMove(c, a.bestUci); if (bm && bm.captured && !(m.captured && m.to === bm.to) && VAL[bm.captured] >= 2 && VAL[bm.captured] - see(c, bm.to) >= 2) missed = { piece: PCN[bm.captured], sq: bm.to }; }
   }
   const prevA = i > 0 ? S.an[i - 1] : null, prevM = i > 0 ? S.moves[i - 1] : null;
   const prevHang = prevA && !NOT_ERRORS.has(prevA.cls) && prevM ? worstHanging(prevM.fenAfter) : null;
@@ -999,7 +1085,8 @@ function coachText(i) {
     case 'brilliant': return hadMate ? `Brilliant! ${m.san} gives up the ${PCN[m.piece]}, and there's no escape from mate.` : `Brilliant! ${m.san} sacrifices the ${PCN[m.piece]}, and it works. ${mine ? 'Great vision.' : 'Your opponent found a great shot.'}`;
     case 'great': return `${mine ? 'Great find!' : 'Your opponent found it.'} ${m.san} was the only good move here. Anything else, like ${a.secondSan}, would have been ${fmtEval(a.secondEval)}.`;
     case 'best': return ea.terminal === 'mate' ? `${m.san} is checkmate. ${mine ? 'Well played!' : 'Game over.'}` : mine ? pick(i, [`${m.san} is the best move. Nicely done.`, `That's the top engine move. Well played.`, `${m.san} is best. You found the strongest continuation.`]) : pick(i, [`${m.san} is best. Your opponent found the strongest move.`, `Your opponent played the top engine move.`]);
-    case 'excellent': return mine ? pick(i, [`${m.san} is excellent. It's nearly as good as ${a.bestSan}.`, `An excellent move. Only ${a.bestSan} was slightly better.`]) : `${m.san} is an excellent move by your opponent.`;
+    case 'excellent': if (hadMate) return `${m.san} still wins, but ${a.bestSan} was faster: mate in ${hadMate}.`;
+      return mine ? pick(i, [`${m.san} is excellent. It's nearly as good as ${a.bestSan}.`, `An excellent move. Only ${a.bestSan} was slightly better.`]) : `${m.san} is an excellent move by your opponent.`;
     case 'good': return mine ? `${m.san} is a good move, though ${a.bestSan} was a bit more accurate.` : `${m.san} is a decent move, though ${a.bestSan} was more accurate for your opponent.`;
   }
   const parts = [];
@@ -1017,7 +1104,12 @@ function coachText(i) {
   else if (hang) parts.push(`It leaves ${your} ${PCN[hang.type]} on ${hang.sq} hanging.`);
   if (hadMate) parts.push(`${You} had mate in ${hadMate} with ${a.bestSan}.`);
   else if (missed) parts.push(`${a.bestSan} would have won a ${missed.piece}.`);
-  else parts.push(`${a.bestSan} was ${a.cls === 'inaccuracy' ? 'a little better' : 'much stronger'}.`);
+  else {
+    const f = a.bestUci && !allowsMate && !hang ? lineFacts(m, a, ea) : null;
+    if (f && f.lost >= 1) parts.push(`After ${f.reply}, it loses ${worth(f.lost)}.`);
+    if (f && f.won >= 1) parts.push(`${a.bestSan} would have won ${worth(f.won)}.`);
+    else parts.push(`${a.bestSan} was ${a.cls === 'inaccuracy' ? 'a little better' : 'much stronger'}${f && f.best.length >= 3 ? ': ' + pvToSan(m.fenBefore, f.best, 3) : ''}.`);
+  }
   if (!mine && (allowsMate || hang)) parts.push('Look for your chance to punish it on the next move.');
   return parts.join(' ');
 }
@@ -1068,7 +1160,7 @@ async function explainMove(i) {
 
 /* ---------- Stats & game rating ---------- */
 // Accuracy -> Game Rating, following Chess.com's accuracy-to-rating pairs from 7 reviewed games. Accuracy itself was fitted to 128 Chess.com-reviewed games.
-const ACC_PTS = [[0, 100], [55, 100], [58, 200], [63, 650], [66, 800], [70, 950], [74, 1050], [77, 1200], [80, 1350], [83, 1500], [86, 1600], [90, 1850], [95, 2250], [98, 2700], [100, 3000]];
+const ACC_PTS = [[0, 100], [45, 100], [53, 300], [57, 400], [63, 650], [66, 800], [70, 950], [74, 1050], [77, 1200], [80, 1350], [83, 1500], [86, 1600], [90, 1850], [95, 2250], [98, 2700], [100, 3000]];
 const ACPL_PTS = [[0, 2800], [10, 2300], [20, 1900], [35, 1450], [50, 1150], [75, 850], [100, 650], [150, 450], [250, 250], [1000, 100]];
 function interp(pts, x) {
   if (x <= pts[0][0]) return pts[0][1];
@@ -1314,10 +1406,12 @@ function summaryCoachText(st) {
   const won = (res === '1-0' && col === 'w') || (res === '0-1' && col === 'b');
   const lost = (res === '1-0' && col === 'b') || (res === '0-1' && col === 'w');
   const opener = won ? 'Nice win!' : lost ? 'A tough one, but there\u2019s a lot to learn here.' : res === '1/2-1/2' ? 'A hard-fought draw.' : 'Let\u2019s look at this game.';
-  const bl = me.counts.blunder, mi = me.counts.mistake + me.counts.miss;
+  const many = (n, one, more) => n ? [`${n} ${n === 1 ? one : more}`] : [];
+  const errs = [...many(me.counts.blunder, 'blunder', 'blunders'), ...many(me.counts.mistake, 'mistake', 'mistakes'), ...many(me.counts.miss, 'missed chance', 'missed chances')];
   let body = me.acc != null ? ` You played with ${me.acc.toFixed(1)}% accuracy.` : '';
   if (me.counts.brilliant) body += ` You found ${me.counts.brilliant === 1 ? 'a brilliant move' : me.counts.brilliant + ' brilliant moves'}.`;
-  body += bl ? ` Watch out for the ${bl === 1 ? 'blunder' : bl + ' blunders'}.` : mi ? ` No blunders, but ${mi === 1 ? 'one mistake' : mi + ' mistakes'} to review.` : ' No mistakes or blunders. Clean game!';
+  const list = errs.length > 1 ? errs.slice(0, -1).join(', ') + ' and ' + errs[errs.length - 1] : errs[0];
+  body += errs.length ? ` There ${/^1 /.test(errs[0]) ? 'was' : 'were'} ${list} to look at.` : ' No blunders, mistakes or missed chances. Clean game!';
   return opener + body;
 }
 function renderSummary() {
