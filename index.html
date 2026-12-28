@@ -1320,8 +1320,10 @@ function renderArrows() {
   if (ANN.tmp && ANN.tmp.to !== ANN.tmp.from) out += arrowSvg(ANN.tmp.from + ANN.tmp.to, ANN_ARROW[ANN.tmp.col]);
   $('arrows').innerHTML = out;
 }
+let lastBarEval = null;   // what the bar shows while a tried move is being worked out
 function renderEvalBar() {
-  const e = curEval(), bar = $('evalbar');
+  const now = curEval(), e = now || (S.explore || S.retry ? lastBarEval : null), bar = $('evalbar');
+  lastBarEval = e;
   bar.classList.toggle('flipped', S.flipped);
   const w = winW(e);
   bar.querySelector('.fill').style.height = (e ? w : 50) + '%';
